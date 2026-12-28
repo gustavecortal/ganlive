@@ -496,7 +496,7 @@ CANDIDATES = 16
 
 def rank(net: nn.Module, dirs: Directions, device, dtype, amount: float,
          floor: float = FLOOR_LEVELS, into=None, relative: float = RANDOM_FLOOR,
-         keep_best: int | None = None) -> Directions:
+         keep_best: int | None = None, probes: int = RANDOM_PROBES) -> Directions:
     """Re-order a basis by what it actually does, and drop the rows that do nothing -- or
     that do no more than a random direction of the same length would.
 
@@ -509,7 +509,7 @@ def rank(net: nn.Module, dirs: Directions, device, dtype, amount: float,
     means: dict[str | None, float] = {}
     if relative > 0.0 and len(dirs):
         # One-sided: `random_like` has drawn half its rows negative. See `RANDOM_PROBES`.
-        probe = random_like(dirs)
+        probe = random_like(dirs, count=probes)
         probe_levels = verify(net, probe, device, dtype=dtype, amount=amount, into=into)
         per_band: dict[str | None, list[float]] = {}
         for name, level in zip(probe.row_bands, probe_levels, strict=True):

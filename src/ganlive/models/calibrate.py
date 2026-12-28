@@ -81,6 +81,11 @@ class Adopted:
         """Dials that were driven and moved nothing."""
         return [d.name for d in self.dials if d.moved < FLOOR_LEVELS]
 
+    def swept(self) -> dict:
+        """What a manifest keeps of the dials, for `dials.table.adopted`."""
+        return {"names": self.names, "rests": [d.rest for d in self.dials],
+                "curves": [list(d.curve) for d in self.dials], "levels": [d.moved for d in self.dials]}
+
     def report(self) -> str:
         live = ", ".join(f"{d.name} {d.moved:.1f}" for d in self.dials) or "none"
         noise = (f"{self.noise} noise pattern(s) already frozen in the file"

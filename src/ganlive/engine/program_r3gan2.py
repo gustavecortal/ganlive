@@ -10,20 +10,21 @@ its gains folded in. Ops, activations being fp16 channel pairs packed in u32:
   up       x2 by moving channels to space, then the [1, 2, 1] blur in both directions
   summary  each channel's mean and deviation over the map, through two dense layers, to the gains
            and shifts of another op's output
-An ending is a bias, those gains and shifts, noise, a residual addition to `out` in place, and an activation. `conv`
-can also move its channels to space ("shuffle") or draw 4x4 pixels a cell ("pixels").
+An ending is a bias, those gains and shifts, noise, a residual addition to `out` in place, and
+an activation. `conv` can also move its channels to space ("shuffle") or draw 4x4 pixels a cell
+("pixels").
 """
 
 from __future__ import annotations
 
 import math
 
-from ganlive.engine import direct
+from ganlive.engine import direct, winograd
 from ganlive.engine.codegen import FORMAT, Builder, bindings, linear, storage, wgsl
+from ganlive.engine.dense import rows
 from ganlive.engine.direct import conv3x3
 from ganlive.engine.gemm import depth, matmul, split
-from ganlive.engine.noise import NOISE, noise_seed
-from ganlive.engine.program_stylegan2 import WINO_A, WINO_B, WINO_G, _combine
+from ganlive.engine.program import _noise
 
 
 def compile_r3gan2(manifest: dict, plans: dict | None = None, output: str = "rgba8",
@@ -67,11 +68,8 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
         lines.append(f"s = s * (1.0 + G[c / 4u]) + G[c / 4u + {half}u];")
     if "noise" in op:
         _, h, w = b.shape(op["out"])
-        key = f"noise.{op['name']}"
-        b.buffer(key, h * w * 4)
-        b.buffer(f"{key}.n", 8, init="words", words=[h * w, noise_seed(op["name"])])
-        b.step(key, NOISE, [key, f"{key}.n"], linear(h * w, 256)[0], load=True)
-        entries += [("N", "array<f32>", key), ("K", "array<f32>", "K")]
+        _noise(b, op["name"], h, w)
+        entries += [("N", "array<f32>", f"noise.{op['name']}"), ("K", "array<f32>", "K")]
         lines.append(f"s += w4({op['noise']}u + c) * N[px] * K[{op['slot']}u];")
     if op.get("pixels"):
         return entries, "\n".join(lines) + _pixels(b, op, output)
@@ -158,47 +156,11 @@ def _wino(b: Builder, op: dict, output: str) -> None:
     cout, name = op["channels"], op["name"]
     if not wino_fits(op, b.m["tensors"]):
         raise ValueError(f"{name}: {cin} to {cout} channels at {h}x{w} does not fit Winograd")
-    bw, blocks, half = w // 2, h * w // 4, cout // 2
+    bw, blocks = w // 2, h * w // 4
     kernels = b.buffer(f"{name}.kernels", 16 * cin * cout * 2)
-    values = "\n".join(f"  let g{t} = unpack2x16float(P[(e + {t * cout}u) >> 1u]);" for t in range(9))
-    stores = "\n".join(
-        f"  Y[{p * cin * half}u + i] = pack2x16float("
-        + _combine(WINO_G[p // 4], WINO_G[p % 4], lambda y, x: f"g{y * 3 + x}") + ");" for p in range(16))
-    groups, index = linear(cin * half)
-    b.step(kernels, wgsl(storage([("P", "array<u32>"), ("Y", "array<u32>")]) + """
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let i = ${index};
-  if (i >= ${n}u) { return; }
-  let e = ${weight}u + (i / ${half}u) * ${taps}u + 2u * (i % ${half}u);
-${values}
-${stores}
-}""", index=index, n=cin * half, half=half, weight=op["w"], taps=9 * cout, values=values, stores=stores),
-           ["P", kernels], groups, load=True)
-
-    # The 4x4 patch of every block, transformed: fp16 pairs [16][cin / 2][blocks].
-    plane = cin // 2 * blocks
-    patches = _shared(b, "patches", 16 * plane * 4)
-    reads = "\n".join(
-        f"  let v{y}{x} = y0 + {y} >= 0 && y0 + {y} < {h} && x0 + {x} >= 0 && x0 + {x} < {w};\n"
-        f"  let d{y}{x} = select(vec2f(0.0), unpack2x16float(X[base + select(0u, u32(y0 + {y}) * {w}u"
-        f" + u32(x0 + {x}), v{y}{x})]), v{y}{x});" for y in range(4) for x in range(4))
-    stores = "\n".join(
-        f"  Y[{p * plane}u + i] = pack2x16float("
-        + _combine(WINO_B[p // 4], WINO_B[p % 4], lambda y, x: f"d{y}{x}") + ");" for p in range(16))
-    groups, index = linear(plane)
-    b.step(f"{name}.patches", wgsl(storage([("X", "array<u32>"), ("Y", "array<u32>")]) + """
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let i = ${index};
-  if (i >= ${n}u) { return; }
-  let c2 = i / ${blocks}u; let block = i % ${blocks}u;
-  let y0 = 2 * i32(block / ${bw}u) - 1; let x0 = 2 * i32(block % ${bw}u) - 1;
-  let base = c2 * ${cells}u;
-${reads}
-${stores}
-}""", index=index, n=plane, blocks=blocks, bw=bw, cells=h * w, reads=reads, stores=stores),
-           [op["in"], patches], groups)
+    winograd.kernels(b, kernels, kernels, op["w"], cin, cout)
+    patches = _shared(b, "patches", 16 * (cin // 2) * blocks * 4)
+    winograd.patches(b, f"{name}.patches", op["in"], patches, cin, h, w)
 
     # The 16 products, `par` being which.
     plan = b.overrides[name]
@@ -224,7 +186,7 @@ ${stores}
                                      for s in range(S)) + ";" for p in range(16))
     pixels = "\n".join(
         f"  {{ let px = (2u * (block / {bw}u) + {i}u) * {w}u + 2u * (block % {bw}u) + {j}u;\n    var s = "
-        + _combine(WINO_A[i], WINO_A[j], lambda a, c: f"m{a * 4 + c}") + f";\n{ending} }}"
+        + winograd.combine(winograd.A[i], winograd.A[j], lambda a, c: f"m{a * 4 + c}") + f";\n{ending} }}"
         for i in range(2) for j in range(2))
     weights = [("P", "array<u32>", "P")] if "w4(" in ending else []
     decl, bufs = bindings([*weights, ("X", "array<vec4f>", sums), _target(op, output), *extra])
@@ -252,17 +214,8 @@ def _head(b: Builder, op: dict, output: str) -> None:
     _, h, w = b.shape(op["out"])
     cells, nz = h * w, b.m["nz"]
     b.buffer("hidden", hidden * 4)
-    b.step("dense", wgsl(storage([("P", "array<u32>"), ("Z", "array<vec4f>"), ("Y", "array<f32>")]) + """
-${HELPERS}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${hidden}u) { return; }
-  var s = 0.0;
-  for (var i = 0u; i < ${nz4}u; i++) { s += dot(w4(${w}u + id.x * ${nz}u + 4u * i), Z[i]); }
-  s += w1(${bias}u + id.x);
-  Y[id.x] = select(s * ${slope}, s, s > 0.0);
-}""", hidden=hidden, nz4=nz // 4, nz=nz, w=op["w"], bias=op["bias"], slope=op["slope"]),
-           ["P", "Z", "hidden"], [math.ceil(hidden / 64), 1, 1])
+    rows(b, "dense", [{"rows": hidden, "k": nz, "w": op["w"], "b": op["bias"], "x": 0}], "Z", "hidden",
+         f"let v = s + w1(B[L] + i); Y[r] = select(v * {op['slope']}, v, v > 0.0);")
     n = hidden // 2 * cells
     groups, index = linear(n)
     b.step("basis", wgsl(storage([("P", "array<u32>"), ("X", "array<f32>"), ("Y", "array<u32>")]) + """
@@ -307,18 +260,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
   let d = sqrt(max(t.zw - t.xy * t.xy, vec2f(0.0)));
   Y[2u * wg.x] = t.x; Y[2u * wg.x + 1u] = t.y; Y[${c}u + 2u * wg.x] = d.x; Y[${c}u + 2u * wg.x + 1u] = d.y;
 }""", n=h * w, c=c), [op["in"], f"{name}.moments"], [c // 2, 1, 1])
-    for source, to, n, m, weight, bias, last in (
-            (f"{name}.moments", f"{name}.hidden", 2 * c, hidden, op["read"], op["read_bias"], "max(s, 0.0)"),
-            (f"{name}.hidden", name, hidden, channels, op["adjust"], op["adjust_bias"], "s")):
-        b.step(f"{to}.dense", wgsl(storage([("P", "array<u32>"), ("X", "array<f32>"), ("Y", "array<f32>")]) + """
-${HELPERS}
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${m}u) { return; }
-  var s = w1(${bias}u + id.x);
-  for (var i = 0u; i < ${n}u; i++) { s += w1(${weight}u + id.x * ${n}u + i) * X[i]; }
-  Y[id.x] = ${last};
-}""", m=m, n=n, weight=weight, bias=bias, last=last), ["P", source, to], [math.ceil(m / 64), 1, 1])
+    rows(b, f"{name}.hidden", [{"rows": hidden, "k": 2 * c, "w": op["read"], "b": op["read_bias"], "x": 0}],
+         f"{name}.moments", f"{name}.hidden", "Y[r] = max(s + w1(B[L] + i), 0.0);")
+    rows(b, f"{name}.gains", [{"rows": channels, "k": hidden, "w": op["adjust"], "b": op["adjust_bias"], "x": 0}],
+         f"{name}.hidden", name, "Y[r] = s + w1(B[L] + i);")
 
 
 def _up(b: Builder, op: dict, output: str) -> None:

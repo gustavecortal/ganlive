@@ -340,10 +340,10 @@ def adopted(names, rests, curves, levels, directions: int = DIRECTIONS) -> Layou
     rest, curve and level per name, as `calibrate` produced them."""
     knobs = shared_knobs(directions)
     for name, rest, curve, level in zip(names, rests, curves, levels, strict=True):
-        family = name.split("_")[0] if name.startswith(("noise_", "gain_", "stage_", "w_")) else name
-        blurb = DERIVED_BLURB.get(family, "a setting this graph declares.")
+        family, _, stage = name.partition("_")
+        blurb = DERIVED_BLURB.get(family if stage else "", "a setting this graph declares.")
         knobs.append(Knob(
-            name, float(rest), blurb.format(h=name.partition("_")[2]), group="MODEL",
+            name, float(rest), blurb.format(h=stage), group="MODEL",
             writes=(Write(name, evenly(curve)),) if len(curve) else (),
             # Every derived dial rests at a gain of 1.0, which is the model as trained.
             poles=("down", "up", "as trained"), measured=float(level)))

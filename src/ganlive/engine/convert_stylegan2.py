@@ -115,10 +115,7 @@ def stylegan2_dials(net, settings, checkpoint, device, *, floor: float = RANDOM_
         "levels": [round(v, 2) for v in found.levels or ()], "report": found.report(),
         "push_shape": list(found.push_shape) if found.push_shape else None, "ranges": ranges}
     return {"directions": directions,
-            "swept": {"names": list(swept.names), "rests": [d.rest for d in swept.dials],
-                      "curves": [list(d.curve) for d in swept.dials],
-                      "levels": [d.moved for d in swept.dials],
-                      "ranges": [[n, S2.BAND_PIXELS[n]] for n in ranges]}}
+            "swept": {**swept.swept(), "ranges": [[n, S2.BAND_PIXELS[n]] for n in ranges]}}
 
 
 def measure(checkpoint, device=None, *, floor: float = RANDOM_FLOOR,

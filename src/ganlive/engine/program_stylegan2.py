@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import math
 
-from ganlive.engine import direct
+from ganlive.engine import direct, winograd
 from ganlive.engine.codegen import FORMAT, HELPERS, WG, Builder, bindings, linear, storage, wgsl
+from ganlive.engine.dense import rows
 from ganlive.engine.direct import conv3x3
 from ganlive.engine.gemm import GEMM_MAX, TK, matmul, split, sum_slices
 
@@ -122,61 +123,11 @@ fn main(@builtin(local_invocation_index) li: u32) {
 }""", nz=nz), ["Z", "h0"], [1, 1, 1])
     src, dst = "h0", "h1"
     for i, layer in enumerate(m["mapping"]):
-        _rows(b, f"map.fc{i}", [{"rows": layer["n_out"], "k": layer["n_in"], "w": layer["w"],
+        rows(b, f"map.fc{i}", [{"rows": layer["n_out"], "k": layer["n_in"], "w": layer["w"],
                                  "b": layer["b"], "x": 0}],
               src, dst, "let v = s + w1(B[L] + i); Y[r] = select(v * 0.2, v, v >= 0.0) * 1.41421356;")
         src, dst = dst, src
     return src
-
-
-#: Threads that share one row of a matrix-vector product, and rows a workgroup takes.
-ROW_THREADS, ROW_GROUP = 64, 4
-
-
-def _rows(b: Builder, name: str, parts: list[dict], src: str, dst: str, store: str,
-          square: bool = False) -> None:
-    """Matrix-vector products in one dispatch, `ROW_THREADS` threads summing each row: part L
-    has `rows` rows of `k` weights at `w` in P, read against X from `x` (squared with
-    `square`), its rows stored one after the other into Y. `store` writes row `r` (the
-    part's row `i`) from its sum `s`, and may read B[L], the part's `b`."""
-    starts = [0]
-    for p in parts:
-        starts.append(starts[-1] + p["rows"])
-    total, n = starts[-1], len(parts)
-
-    def table(values) -> str:
-        return f"array<u32, {len(values)}>({', '.join(f'{v}u' for v in values)})"
-
-    x = "X[X0[L] + k] * X[X0[L] + k]" if square else "X[X0[L] + k]"
-    groups, index = linear(math.ceil(total / ROW_GROUP), 1)
-    b.step(name, wgsl(storage([("P", "array<u32>"), ("X", "array<f32>"), ("Y", "array<f32>")]) + """
-${HELPERS}
-const START = ${starts};
-const W = ${w}; const B = ${bias}; const K = ${k}; const X0 = ${x0};
-var<workgroup> part: array<f32, ${size}>;
-@compute @workgroup_size(${size})
-fn main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) li: u32) {
-  let r = ${index} * ${group}u + li / ${threads}u; let t = li % ${threads}u;
-  var L = 0u;
-  while (L + 1u < ${n}u && START[L + 1u] <= r) { L++; }
-  let i = r - START[L];
-  var s = 0.0;
-  if (r < ${total}u) {
-    for (var k = t; k < K[L]; k += ${threads}u) { s += w1(W[L] + i * K[L] + k) * ${x}; }
-  }
-  part[li] = s;
-  workgroupBarrier();
-  for (var half = ${half}u; half > 0u; half >>= 1u) {
-    if (t < half) { part[li] += part[li + half]; }
-    workgroupBarrier();
-  }
-  if (r < ${total}u && t == 0u) { s = part[li]; ${store} }
-}""", starts=table(starts), w=table([p["w"] for p in parts]),
-                      bias=table([p.get("b", 0) for p in parts]), k=table([p["k"] for p in parts]),
-                      x0=table([p["x"] for p in parts]), size=ROW_THREADS * ROW_GROUP,
-                      group=ROW_GROUP, threads=ROW_THREADS, half=ROW_THREADS // 2, n=n,
-                      total=total, x=x, index=index, store=store),
-           ["P", src, dst], groups)
 
 
 def _ws(b: Builder, mapped: str) -> None:
@@ -205,10 +156,10 @@ def _styles(b: Builder, ops: list[dict]) -> None:
     """Every modulated layer's styles `A w + b` into S at its `s`, then every conv's
     demodulation `rsqrt(E s^2)` into D at its `d`: two dispatches for the whole frame."""
     wd = b.m["w_dim"]
-    _rows(b, "styles", [{"rows": op["cin"], "k": wd, "w": op["affine"], "b": op["affine_b"],
+    rows(b, "styles", [{"rows": op["cin"], "k": wd, "w": op["affine"], "b": op["affine_b"],
                          "x": op["ws"] * wd} for op in ops],
           "WS", "S", "Y[r] = s + w1(B[L] + i);")
-    _rows(b, "demod", [{"rows": op["cout"], "k": op["cin"], "w": op["energy"], "x": op["s"]}
+    rows(b, "demod", [{"rows": op["cout"], "k": op["cin"], "w": op["energy"], "x": op["s"]}
                        for op in ops if op["op"] == "conv"],
           "S", "D", "Y[r] = inverseSqrt(s + 1e-8);", square=True)
 
@@ -333,15 +284,6 @@ def _override(b: Builder, name: str) -> dict:
     return {k: v for k, v in b.overrides.get(name, {}).items() if k not in ("gemm", "wino")}
 
 
-# Winograd F(2x2, 3x3) (Lavin and Gray, 2016): a 2x2 block of a 3x3 convolution from its 4x4
-# input patch d and the kernel g is A^T [(G g G^T) * (B^T d B)] A, 16 products where the direct
-# sum takes 36. The weights do not change between frames (the styles scale the input, the
-# demodulation the output), so G g G^T is made once, at load.
-WINO_B = ((1, 0, -1, 0), (0, 1, 1, 0), (0, -1, 1, 0), (0, 1, 0, -1))      # B^T
-WINO_G = ((1, 0, 0), (0.5, 0.5, 0.5), (0.5, -0.5, 0.5), (0, 0, 1))
-WINO_A = ((1, 1, 1, 0), (0, 1, -1, -1))                                    # A^T
-
-
 def _wino_fits(op: dict) -> bool:
     """Whether a plain conv can run through Winograd: 2x2 blocks and whole product tiles."""
     return op["h"] % 2 == 0 and op["w"] % 2 == 0 and _tiles(op, 1)
@@ -353,17 +295,6 @@ def _as_wino(overrides: dict, op: dict) -> bool:
     forced = overrides.get(op["name"], {}).get("wino")
     lo, hi = WINO_BLOCKS
     return _wino_fits(op) and (lo <= _blocks(op) <= hi if forced is None else forced)
-
-
-def _combine(rows, cols, value) -> str:
-    """The WGSL sum of `rows[a] * value(i, j) * cols[b]` over i, j, its zero terms left out."""
-    terms = []
-    for i, ra in enumerate(rows):
-        for j, cb in enumerate(cols):
-            k = ra * cb
-            if k:
-                terms.append(("" if k == 1 else "-" if k == -1 else f"{k} * ") + value(i, j))
-    return " + ".join(terms).replace("+ -", "- ")
 
 
 def _blocks(op: dict) -> int:
@@ -386,51 +317,12 @@ def _wino(b: Builder, op: dict, src: str, dst: str) -> None:
     name = op["name"]
     # Once: the kernel of each (input, output pair) as its 16 values, f16 pairs [16][cin][cout/2].
     v = b.buffer(f"wino.{name}", 16 * cin * cout * 2)
-    g = "\n".join(f"  let g{t} = unpack2x16float(P[(e + {t * cout}u) >> 1u]);" for t in range(9))
-    stores = "\n".join(
-        f"  Y[{p * cin * cout // 2}u + i] = pack2x16float("
-        + _combine(WINO_G[p // 4], WINO_G[p % 4], lambda y, x: f"g{y * 3 + x}") + ");"
-        for p in range(16))
-    n = cin * cout // 2
-    groups, index = linear(n)
-    b.step(f"{name}.wino", wgsl(storage([("P", "array<u32>"), ("Y", "array<u32>")]) + """
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let i = ${index};
-  if (i >= ${n}u) { return; }
-  let ci = i / ${half}u; let co = 2u * (i % ${half}u);
-  let e = ${weight}u + ci * ${taps}u + co;
-${g}
-${stores}
-}""", index=index, n=n, half=cout // 2, weight=op["weight"], taps=9 * cout, g=g, stores=stores),
-           ["P", v], groups, load=True)
+    winograd.kernels(b, f"{name}.wino", v, op["weight"], cin, cout)
 
     # Each frame: the 4x4 patch of every block, B^T d B, as f16 pairs [16][cin/2][blocks]. The
     # styles scale it as the products read it, in f32, so that what is stored stays as small as
     # the features.
-    plane, cells = cin // 2 * blocks, h * w
-    reads = "\n".join(
-        f"  let v{y}{x} = y0 + {y} >= 0 && y0 + {y} < {h} && x0 + {x} >= 0 && x0 + {x} < {w};\n"
-        f"  let d{y}{x} = select(vec2f(0.0), unpack2x16float(X[base + select(0u, u32(y0 + {y}) * {w}u"
-        f" + u32(x0 + {x}), v{y}{x})]), v{y}{x});"
-        for y in range(4) for x in range(4))
-    stores = "\n".join(
-        f"  Y[{p * plane}u + i] = pack2x16float("
-        + _combine(WINO_B[p // 4], WINO_B[p % 4], lambda y, x: f"d{y}{x}") + ");"
-        for p in range(16))
-    groups, index = linear(plane)
-    b.step(f"{name}.in", wgsl(storage([("X", "array<u32>"), ("Y", "array<u32>")]) + """
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-  let i = ${index};
-  if (i >= ${n}u) { return; }
-  let c2 = i / ${blocks}u; let blk = i % ${blocks}u;
-  let y0 = 2 * i32(blk / ${bw}u) - 1; let x0 = 2 * i32(blk % ${bw}u) - 1;
-  let base = c2 * ${cells}u;
-${reads}
-${stores}
-}""", index=index, n=plane, blocks=blocks, bw=bw, cells=cells, reads=reads, stores=stores),
-           [src, "T"], groups)
+    winograd.patches(b, f"{name}.in", src, "T", cin, h, w)
 
     # The 16 products, `par` being which: A [blocks x cin] from T, B [cin x cout] from the kernels.
     plan = _wino_plan(b, op)
@@ -454,7 +346,7 @@ ${stores}
     outs = []
     for i in range(2):
         for j in range(2):
-            out = _combine(WINO_A[i], WINO_A[j], lambda a, c: f"m{a * 4 + c}")
+            out = winograd.combine(winograd.A[i], winograd.A[j], lambda a, c: f"m{a * 4 + c}")
             lines = [f"let px = (2u * (blk / {bw}u) + {i}u) * {w}u + 2u * (blk % {bw}u) + {j}u;",
                      *_epilogue(op, f"({out}) * d", h * w)]
             outs.append("  { " + " ".join(line for line in lines if line) + " }")

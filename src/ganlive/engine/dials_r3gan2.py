@@ -3,6 +3,8 @@ conversion itself is photogan's (`python -m photogan.browser`), which calls this
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import torch
 
@@ -17,6 +19,8 @@ from ganlive.settings import Settings
 JUDGED_AT = 0.5
 #: How many times a random direction's effect a direction must have there.
 FLOOR = 1.5
+#: Random directions that effect is averaged over: a low bar needs a steadier one than most.
+PROBES = 16
 #: Full travel moves the picture this share of the way to an unrelated one.
 TRAVEL = 0.5
 
@@ -30,47 +34,36 @@ class Played(torch.nn.Module):
         self.model, self.settings = model, settings
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        self.model.set_latent(z.detach().float().cpu().numpy())
-        self.model.set_settings(self.settings.vec.detach().float().cpu().numpy())
+        self.model.set_latent(z.numpy())
+        self.model.set_settings(self.settings.vec.numpy())
         self.model.frame()
         return torch.from_numpy(self.model.read().copy())[None]
 
 
-def directions_of(net: Played, nz: int, seeds: int = 6) -> tuple[torch.Tensor, list[float], str]:
-    """The latent directions the whole generator is most sensitive to (`derive.metric`), that beat
-    random ones: rows scaled so that a dial's full travel buys the same change on each, what it
-    buys in 8-bit levels, and a report."""
+def directions_of(net: Played, nz: int) -> tuple[derive.Directions, list[float]]:
+    """The latent directions the whole generator is most sensitive to (`derive.metric`) that beat
+    random ones, scaled so that a dial's full travel buys the same change on each, and what it
+    buys in 8-bit levels."""
     dtype = torch.float32
-    basis, strength = derive._top(derive.metric(net, nz, "cpu", dtype, seeds=seeds).float(),
+    basis, strength = derive._top(derive.metric(net, nz, "cpu", dtype, seeds=6).float(),
                                   2 * table.DIRECTIONS)
     found = derive.Directions(basis=basis, strength=strength, source="image metric", shape=(nz, nz))
-    random = derive.verify(net, derive.random_like(found, count=16), "cpu", dtype, amount=JUDGED_AT)
-    bar = sum(random) / len(random)
-    up, down = derive.travel(net, found, "cpu", dtype, JUDGED_AT)
-    found, up, down = derive.orient(found, up, down)
-    moved = derive.middle(up, down)
-    keep = sorted((i for i, level in enumerate(moved) if level >= FLOOR * bar),
-                  key=lambda i: -moved[i])[:table.DIRECTIONS]
+    found = derive.rank(net, found, "cpu", dtype, JUDGED_AT, floor=0.0, relative=FLOOR,
+                        keep_best=table.DIRECTIONS, probes=PROBES)
     pictures = [net(latent(nz, 100 + k, "cpu", dtype)) for k in range(8)]
     apart = [levels(a, b) for i, a in enumerate(pictures) for b in pictures[:i]]
     target = TRAVEL * sum(apart) / len(apart)
 
-    def bought(row: torch.Tensor, scale: float) -> float:
-        one = derive.Directions(basis=row[None] * scale, strength=strength[:1], source="", shape=(nz, nz))
-        return derive.middle(*derive.travel(net, one, "cpu", dtype, table.DIRECTION_RANGE))[0]
+    def scaled(by: torch.Tensor) -> tuple[derive.Directions, list[float]]:
+        rows = replace(found, basis=found.basis * by[:, None])
+        return rows, derive.middle(*derive.travel(net, rows, "cpu", dtype, table.DIRECTION_RANGE))
 
-    rows, reached = [], []
-    for i in keep:
-        lo, hi = 0.0, 2.0
-        for _ in range(6):
-            mid = (lo + hi) / 2
-            lo, hi = (mid, hi) if bought(found.basis[i], mid) < target else (lo, mid)
-        rows.append(found.basis[i] * (lo + hi) / 2)
-        reached.append(bought(rows[-1], 1.0))
-    report = (f"{len(keep)} of {len(moved)} directions of the whole generator beat a random one "
-              f"{FLOOR:g}x at a push of {JUDGED_AT:g}: "
-              + ", ".join(f"{moved[i] / bar:.1f}x" for i in keep))
-    return torch.stack(rows) if rows else torch.zeros(0, nz), reached, report
+    low, high = torch.zeros(len(found)), torch.full((len(found),), 2.0)
+    for _ in range(6):
+        middle = (low + high) / 2
+        short = torch.tensor(scaled(middle)[1]) < target
+        low, high = torch.where(short, middle, low), torch.where(short, high, middle)
+    return scaled((low + high) / 2)
 
 
 def measure(manifest: dict, model) -> dict:
@@ -82,11 +75,10 @@ def measure(manifest: dict, model) -> dict:
     with torch.no_grad():
         found = measured(TorchProbe(net, settings, nz, "cpu", torch.float32), settings.names)
         settings.reset()
-        rows, reached, report = directions_of(net, nz)
+        directions, reached = directions_of(net, nz)
+    report = directions.report()
     print(f"{found.report()}\n{report}", flush=True)
-    return {"swept": {"names": found.names, "rests": [d.rest for d in found.dials],
-                      "curves": [list(d.curve) for d in found.dials],
-                      "levels": [d.moved for d in found.dials]},
-            "directions": None if not len(rows) else {
-                "basis": np.round(rows.numpy(), 6).tolist(),
+    return {"swept": found.swept(),
+            "directions": None if not len(directions) else {
+                "basis": np.round(directions.basis.numpy(), 6).tolist(),
                 "levels": [round(v, 2) for v in reached], "report": report}}
