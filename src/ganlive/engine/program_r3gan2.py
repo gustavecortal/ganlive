@@ -72,7 +72,7 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
         b.buffer(f"{key}.n", 8, init="words", words=[h * w, noise_seed(op["name"])])
         b.step(key, NOISE, [key, f"{key}.n"], linear(h * w, 256)[0], load=True)
         entries += [("N", "array<f32>", key), ("K", "array<f32>", "K")]
-        lines.append(f"s += w4({op['noise']}u + c) * N[px] * K[0];")
+        lines.append(f"s += w4({op['noise']}u + c) * N[px] * K[{op['slot']}u];")
     if op.get("pixels"):
         return entries, "\n".join(lines) + _pixels(b, op, output)
     c, h, w = b.shape(op["out"])
@@ -85,6 +85,9 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
         lines.append("let to = c / 2u; let at = px;")
     lines.append(f"let i = to * {h * w}u + at; let j = i + {h * w}u;")
     if op.get("add"):
+        if "slot" in op:                # how strongly the stage this layer closes acts
+            entries.append(("K", "array<f32>", "K"))
+            lines.append(f"s *= K[{op['slot']}u];")
         lines.append("s += vec4f(unpack2x16float(Y[i]), unpack2x16float(Y[j]));")
     if "slope" in op:
         lines.append("s = max(s, vec4f(0.0));" if op["slope"] == 0 else f"s = select(s * {op['slope']}, s, s > vec4f(0.0));")

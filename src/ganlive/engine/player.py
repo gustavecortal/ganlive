@@ -134,6 +134,9 @@ def dials_of(program: dict) -> tuple[table.Layout, PlayedDirections | None]:
         layout = table.stylegan2() if swept is None else table.stylegan2(
             swept["names"], swept["rests"], [tuple(c) for c in swept["curves"]],
             swept["levels"], tuple(tuple(r) for r in swept["ranges"]))
+    elif program.get("family") == "r3gan2":
+        swept = dials.get("swept") or {}
+        layout = table.adopted(*(swept.get(k, ()) for k in ("names", "rests", "curves", "levels")))
     else:
         layout = fastgan_dials.fastgan(noise_gains=dials.get("noise_gains"))
     measured = dials.get("measured", {})

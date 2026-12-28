@@ -325,6 +325,8 @@ DERIVED_BLURB = {
              "as this rises. Derived from the graph and measured on it.",
     "gain": "the gain on everything the {h}-tall stage hands upward. Derived from the graph "
             "and measured on it.",
+    "stage": "how strongly the {h}-tall stage reshapes what the stages before it drew. Derived "
+             "from the network and measured on it.",
     # A StyleGAN2's truncation per style range: only that family names a dial `w_*`.
     "w": "how far this model's {h} styles are pulled toward the average `w` it was trained "
          "around -- truncation, for that range of layers alone. Below its rest the picture is "
@@ -338,7 +340,7 @@ def adopted(names, rests, curves, levels, directions: int = DIRECTIONS) -> Layou
     rest, curve and level per name, as `calibrate` produced them."""
     knobs = shared_knobs(directions)
     for name, rest, curve, level in zip(names, rests, curves, levels, strict=True):
-        family = name.split("_")[0] if name.startswith(("noise_", "gain_", "w_")) else name
+        family = name.split("_")[0] if name.startswith(("noise_", "gain_", "stage_", "w_")) else name
         blurb = DERIVED_BLURB.get(family, "a setting this graph declares.")
         knobs.append(Knob(
             name, float(rest), blurb.format(h=name.partition("_")[2]), group="MODEL",
