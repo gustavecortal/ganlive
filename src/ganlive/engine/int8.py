@@ -43,6 +43,17 @@ def matrices(manifest: dict) -> list[list[int]]:
                 add(op["affine"], op["cin"], manifest["w_dim"], 0)
             if op["op"] == "conv":
                 add(op["weight"], op["cin"] * 9, op["cout"], 1)
+    elif manifest.get("family") == "r3gan2":
+        tensors = manifest["tensors"]
+        for op in manifest["ops"]:
+            if op["op"] == "head":
+                _, h, w = tensors[op["out"]]
+                add(op["w"], op["hidden"], manifest["nz"], 0)
+                add(op["basis"], op["hidden"], h * w * op["group"], 0)
+            elif op["op"] == "point":
+                add(op["w"], tensors[op["in"]][0], tensors[op["out"]][0], 1)
+            elif op["op"] in ("grouped", "conv"):
+                add(op["w"], tensors[op["in"]][0] // op.get("groups", 1) * 9, op["channels"], 1)
     else:
         tensors = manifest["tensors"]
         for op in manifest["ops"]:
