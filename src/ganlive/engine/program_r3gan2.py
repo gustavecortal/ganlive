@@ -21,8 +21,9 @@ import math
 from ganlive.engine import direct
 from ganlive.engine.codegen import FORMAT, Builder, bindings, linear, storage, wgsl
 from ganlive.engine.direct import conv3x3
-from ganlive.engine.gemm import depth, matmul
+from ganlive.engine.gemm import depth, matmul, split
 from ganlive.engine.noise import NOISE, noise_seed
+from ganlive.engine.program_stylegan2 import WINO_A, WINO_B, WINO_G, _combine
 
 
 def compile_r3gan2(manifest: dict, plans: dict | None = None, output: str = "rgba8",
@@ -48,7 +49,9 @@ def compile_r3gan2(manifest: dict, plans: dict | None = None, output: str = "rgb
 def plan_choices(manifest: dict) -> dict[str, list[dict]]:
     """Each layer's plans worth trying, by the name of its step."""
     points = [{"rm": rm, "rn": rn} for rm in (4, 8) for rn in (1, 2)]
-    return {op["name"]: points if op["op"] == "point" else direct.CHOICES
+    wino = [{"wino": True, "rm": rm, **({"S": S} if S else {})} for rm in (4, 8) for S in (None, 1, 2, 4)]
+    return {op["name"]: points if op["op"] == "point" else
+            direct.CHOICES + (wino if wino_fits(op, manifest["tensors"]) else [])
             for op in manifest["ops"] if op["op"] in ("point", "grouped", "conv")}
 
 
@@ -126,11 +129,118 @@ def _conv(b: Builder, op: dict, output: str) -> None:
     cin, h, w = b.shape(op["in"])
     cout = op["channels"]
     default = {"by": 2, "bx": 2, "oct": 8, **({"slm": True} if b.browser else {})}
+    if b.overrides.get(op["name"], {}).get("wino"):
+        _wino(b, op, output)
+        return
     plan = direct.check(dict(b.overrides.get(op["name"], default)), op["name"], cout, h, w)
     extra, ending = _ending(b, op, output)
+    # An automatic layout drops a binding the shader never reads.
+    weights = [("P", "array<u32>", "P")] if "w4(" in ending or not plan.get("f32") else []
     conv3x3(b, step=op["name"], cin=cin, cout=cout, h=h, w=w, plan=plan, mats={"v": op["w"]},
-            entries=[("P", "array<u32>", "P"), ("X", "array<u32>", op["in"]), _target(op, output), *extra],
+            entries=[*weights, ("X", "array<u32>", op["in"]), _target(op, output), *extra],
             finish=lambda acc: f"    var s = {acc['v']};\n{ending}", groups=op.get("groups", 1))
+
+
+def wino_fits(op: dict, tensors: dict) -> bool:
+    """Whether a conv can run through Winograd: 2x2 blocks and whole product tiles."""
+    cin, h, w = tensors[op["in"]]
+    return (op["op"] == "conv" and h % 2 == 0 and w % 2 == 0 and cin % 16 == 0
+            and op["channels"] % 32 == 0)
+
+
+def _wino(b: Builder, op: dict, output: str) -> None:
+    """A conv through Winograd F(2x2, 3x3), as `program_stylegan2._wino` without its styles: each
+    2x2 block from the 4x4 patch around it, in 16 products where the direct sum takes 36."""
+    cin, h, w = b.shape(op["in"])
+    cout, name = op["channels"], op["name"]
+    if not wino_fits(op, b.m["tensors"]):
+        raise ValueError(f"{name}: {cin} to {cout} channels at {h}x{w} does not fit Winograd")
+    bw, blocks, half = w // 2, h * w // 4, cout // 2
+    kernels = b.buffer(f"{name}.kernels", 16 * cin * cout * 2)
+    values = "\n".join(f"  let g{t} = unpack2x16float(P[(e + {t * cout}u) >> 1u]);" for t in range(9))
+    stores = "\n".join(
+        f"  Y[{p * cin * half}u + i] = pack2x16float("
+        + _combine(WINO_G[p // 4], WINO_G[p % 4], lambda y, x: f"g{y * 3 + x}") + ");" for p in range(16))
+    groups, index = linear(cin * half)
+    b.step(kernels, wgsl(storage([("P", "array<u32>"), ("Y", "array<u32>")]) + """
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = ${index};
+  if (i >= ${n}u) { return; }
+  let e = ${weight}u + (i / ${half}u) * ${taps}u + 2u * (i % ${half}u);
+${values}
+${stores}
+}""", index=index, n=cin * half, half=half, weight=op["w"], taps=9 * cout, values=values, stores=stores),
+           ["P", kernels], groups, load=True)
+
+    # The 4x4 patch of every block, transformed: fp16 pairs [16][cin / 2][blocks].
+    plane = cin // 2 * blocks
+    patches = _shared(b, "patches", 16 * plane * 4)
+    reads = "\n".join(
+        f"  let v{y}{x} = y0 + {y} >= 0 && y0 + {y} < {h} && x0 + {x} >= 0 && x0 + {x} < {w};\n"
+        f"  let d{y}{x} = select(vec2f(0.0), unpack2x16float(X[base + select(0u, u32(y0 + {y}) * {w}u"
+        f" + u32(x0 + {x}), v{y}{x})]), v{y}{x});" for y in range(4) for x in range(4))
+    stores = "\n".join(
+        f"  Y[{p * plane}u + i] = pack2x16float("
+        + _combine(WINO_B[p // 4], WINO_B[p % 4], lambda y, x: f"d{y}{x}") + ");" for p in range(16))
+    groups, index = linear(plane)
+    b.step(f"{name}.patches", wgsl(storage([("X", "array<u32>"), ("Y", "array<u32>")]) + """
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = ${index};
+  if (i >= ${n}u) { return; }
+  let c2 = i / ${blocks}u; let block = i % ${blocks}u;
+  let y0 = 2 * i32(block / ${bw}u) - 1; let x0 = 2 * i32(block % ${bw}u) - 1;
+  let base = c2 * ${cells}u;
+${reads}
+${stores}
+}""", index=index, n=plane, blocks=blocks, bw=bw, cells=h * w, reads=reads, stores=stores),
+           [op["in"], patches], groups)
+
+    # The 16 products, `par` being which.
+    plan = b.overrides[name]
+    rm, rn = plan.get("rm", 4), plan.get("rn", 1)
+    tk = depth(b.shared, rm, rn, 1)
+    S = plan.get("S") or split(math.ceil(blocks / (8 * rm)) * (cout // (32 * rn)) * 16, cin // tk)
+    sums = _shared(b, "sums", 16 * S * blocks * cout * 4)
+    gather = (f"      let base = (par * {cin // 2}u + k / 2u) * {blocks}u;\n" + "\n".join(
+        f"      if (m4 + {i}u < {blocks}u) {{ let x = unpack2x16float(X[base + m4 + {i}u]); "
+        f"v0[{i}] = x.x; v1[{i}] = x.y; }}" for i in range(4)))
+    decl, bufs = bindings([("X", "array<u32>", patches), ("Y", "array<vec4f>", sums),
+                           ("V", "array<u32>", kernels)])
+    code, groups = matmul(
+        M=blocks, N=cout, K=cin, S=S, rm=rm, rn=rn, mats=("w",), decl=decl, gather=gather, parts=16, tk=tk,
+        bload=f"      let q = ((par * {cin}u + k) * {cout}u + nn) / 2u; "
+              f"Bw[e] = vec4f(unpack2x16float(V[q]), unpack2x16float(V[q + 1u]));")
+    b.step(f"{name}.products", code, bufs, groups)
+
+    # Back: the four pixels of each block from its 16 sums.
+    extra, ending = _ending(b, op, output)
+    total = "\n".join(
+        f"  var m{p} = " + " + ".join(f"X[({(p * S + s) * blocks}u + block) * {cout // 4}u + c / 4u]"
+                                     for s in range(S)) + ";" for p in range(16))
+    pixels = "\n".join(
+        f"  {{ let px = (2u * (block / {bw}u) + {i}u) * {w}u + 2u * (block % {bw}u) + {j}u;\n    var s = "
+        + _combine(WINO_A[i], WINO_A[j], lambda a, c: f"m{a * 4 + c}") + f";\n{ending} }}"
+        for i in range(2) for j in range(2))
+    weights = [("P", "array<u32>", "P")] if "w4(" in ending else []
+    decl, bufs = bindings([*weights, ("X", "array<vec4f>", sums), _target(op, output), *extra])
+    n = blocks * cout // 4
+    groups, index = linear(n)
+    b.step(name, wgsl(decl + ("${HELPERS}" if weights else "") + """
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  let i = ${index};
+  if (i >= ${n}u) { return; }
+  let c = (i % ${q4}u) * 4u; let block = i / ${q4}u;
+${total}
+${pixels}
+}""", index=index, n=n, q4=cout // 4, total=total, pixels=pixels), bufs, groups)
+
+
+def _shared(b: Builder, name: str, size: int) -> str:
+    """A buffer every layer that needs one of its name uses in turn, as large as the largest."""
+    return b.buffer(name, max(size, b.buffers.get(name, {}).get("size", 0)))
 
 
 def _head(b: Builder, op: dict, output: str) -> None:

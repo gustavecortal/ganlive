@@ -119,8 +119,7 @@ def conv3x3(b: Builder, *, step: str, cin: int, cout: int, h: int, w: int, plan:
         entries = [*entries, ("W", "array<vec4f>", f32_weights(b, step, mats, cin, cout))]
     shared = f"var<workgroup> F: array<u32, {CH * RY * RX}>;" if tiled else ""
     decl, bufs = bindings(entries)
-    code = wgsl(decl + """
-${HELPERS}
+    code = wgsl(decl + ("${HELPERS}" if any(name == "P" for name, *_ in entries) else "") + """
 ${helpers}
 ${shared}
 @compute @workgroup_size(${WG}, ${WG}, 1)
