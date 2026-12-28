@@ -192,12 +192,11 @@ def calibrate(probe: _Probe, found: Adopted, target: float = TARGET_LEVELS,
     """Measure every dial and give each the curve that buys the same change per turn."""
     z = probe.latent(seed)
     base = probe.frame(z)
-    steps = [target * (i + 1) / KNOTS for i in range(KNOTS)]
     for slot, dial in enumerate(found.dials):
         noise = dial.name.startswith("noise_")
         floor_v, ceiling = NOISE_RANGE if noise else GAIN_RANGE
-        up = _sweep(probe, z, base, slot, ceiling, stop=steps[-1])
-        down = _sweep(probe, z, base, slot, floor_v, stop=steps[-1])
+        up = _sweep(probe, z, base, slot, ceiling, stop=target)
+        down = _sweep(probe, z, base, slot, floor_v, stop=target)
         reached = (max(l for _k, l in down), max(l for _k, l in up))
         # What full travel buys: the target, or less for a dial that cannot get there, so a
         # weak dial reads as weak.
@@ -205,14 +204,17 @@ def calibrate(probe: _Probe, found: Adopted, target: float = TARGET_LEVELS,
 
         # A side that cannot buy one knot is left off the dial. Gains often have one dead
         # half: an instance norm downstream divides a gain above 1 straight back out.
-        live = (reached[0] >= steps[0], reached[1] >= steps[0])
+        live = tuple(r >= target / KNOTS for r in reached)
+        # Even shares of what the side can buy, so that a weak one has no travel that does nothing.
+        below, above = (_knots(side, [min(r, target) * (i + 1) / KNOTS for i in range(KNOTS)])
+                        for side, r in zip((down, up), reached, strict=True))
         if all(live):
-            dial.curve = tuple(_knots(down, steps)[::-1]) + (1.0,) + tuple(_knots(up, steps))
+            dial.curve = (*below[::-1], 1.0, *above)
             dial.rest = 0.5
         elif live[0]:
-            dial.curve = tuple(_knots(down, steps)[::-1]) + (1.0,)
+            dial.curve = (*below[::-1], 1.0)
             dial.rest = 1.0
         else:
-            dial.curve = (1.0,) + tuple(_knots(up, steps))
+            dial.curve = (1.0, *above)
             dial.rest = 0.0
     return found

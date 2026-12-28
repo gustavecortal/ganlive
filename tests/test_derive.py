@@ -6,6 +6,7 @@ is a property of a trained model, and is not tested here.
 """
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 
@@ -422,3 +423,22 @@ def test_a_wide_pool_keeps_each_band_its_own_share():
     kept = rank(net, pool, "cpu", torch.float32, amount=2.0, relative=0.0, floor=0.0,
                 into=net.mapping.push, keep_best=3 * nbands)
     assert [kept.ranges.count(name) for name, _lo, _hi in S2.BANDS] == [3] * nbands
+
+
+def test_a_weak_dial_has_no_travel_that_does_nothing():
+    """A noise dial that cannot reach the target spreads its curve over the change it can buy."""
+    from types import SimpleNamespace
+
+    from ganlive.models.calibrate import TARGET_LEVELS, TorchProbe, measured
+
+    settings = SimpleNamespace(names=("noise_16",), write=np.ones(1, np.float32), commit=lambda: None)
+    weakest = 0.4 * TARGET_LEVELS           # what turning the noise off changes
+
+    def net(_z):
+        return torch.full((1, 3, 4, 4), -1.0 + 2.0 * weakest * float(settings.write[0]) / 255.0)
+
+    dial, = measured(TorchProbe(net, settings, 8, dtype=torch.float32), settings.names).dials
+    changes = weakest * np.diff(dial.curve)
+    assert dial.rest == 0.5 and len(changes) == 8
+    assert changes[:4] == pytest.approx(weakest / 4, rel=0.1)
+    assert changes[4:] == pytest.approx(TARGET_LEVELS / 4, rel=0.1)
