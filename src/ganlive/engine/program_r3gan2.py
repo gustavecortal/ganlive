@@ -8,7 +8,9 @@ its gains folded in. Ops, activations being fp16 channel pairs packed in u32:
   grouped  3x3 convolution in groups of 32 channels
   conv     3x3 convolution
   up       x2 by moving channels to space, then the [1, 2, 1] blur in both directions
-An ending is a bias, noise, a residual addition to `out` in place, and an activation. `conv`
+  summary  each channel's mean and deviation over the map, through two dense layers, to the gains
+           and shifts of another op's output
+An ending is a bias, those gains and shifts, noise, a residual addition to `out` in place, and an activation. `conv`
 can also move its channels to space ("shuffle") or draw 4x4 pixels a cell ("pixels").
 """
 
@@ -34,7 +36,8 @@ def compile_r3gan2(manifest: dict, plans: dict | None = None, output: str = "rgb
     b.buffer("out", m["height"] * m["width"] * (12 if output == "f32" else 4))
     for name, (c, h, w) in m["tensors"].items():
         b.buffer(name, c // 2 * h * w * 4)
-    makers = {"head": _head, "point": _point, "grouped": _conv, "conv": _conv, "up": _up}
+    makers = {"head": _head, "point": _point, "grouped": _conv, "conv": _conv, "up": _up,
+              "summary": _summary}
     for op in m["ops"]:
         makers[op["op"]](b, op, output)
     return {"format": FORMAT, "nz": m["nz"], "height": m["height"], "width": m["width"],
@@ -55,6 +58,10 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
     entries, lines = [], []
     if "bias" in op:
         lines.append(f"s += w4({op['bias']}u + c);")
+    if "summary" in op:
+        half = b.shape(op["out"])[0] // 4
+        entries.append(("G", "array<vec4f>", op["summary"]))
+        lines.append(f"s = s * (1.0 + G[c / 4u]) + G[c / 4u + {half}u];")
     if "noise" in op:
         _, h, w = b.shape(op["out"])
         key = f"noise.{op['name']}"
@@ -163,6 +170,42 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   Y[i] = pack2x16float(vec2f(at(2u * pair, cell), at(2u * pair + 1u, cell)));
 }""", group=group, basis=op["basis"], cells=cells, slope=op["slope"], n=n, index=index),
            ["P", "hidden", op["out"]], groups)
+
+
+def _summary(b: Builder, op: dict, output: str) -> None:
+    c, h, w = b.shape(op["in"])
+    hidden, channels, name = op["hidden"], op["channels"], op["name"]
+    b.buffer(f"{name}.moments", 8 * c)
+    b.buffer(f"{name}.hidden", 4 * hidden)
+    b.buffer(name, 4 * channels)
+    # One workgroup a channel pair, its 64 threads sharing the map.
+    b.step(f"{name}.moments", wgsl(storage([("X", "array<u32>"), ("Y", "array<f32>")]) + """
+var<workgroup> F: array<vec4f, 64>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
+  var s = vec4f(0.0);
+  for (var i = li; i < ${n}u; i += 64u) { let v = unpack2x16float(X[wg.x * ${n}u + i]); s += vec4f(v, v * v); }
+  F[li] = s;
+  workgroupBarrier();
+  if (li > 0u) { return; }
+  var t = vec4f(0.0);
+  for (var i = 0u; i < 64u; i++) { t += F[i]; }
+  t /= ${n}.0;
+  let d = sqrt(max(t.zw - t.xy * t.xy, vec2f(0.0)));
+  Y[2u * wg.x] = t.x; Y[2u * wg.x + 1u] = t.y; Y[${c}u + 2u * wg.x] = d.x; Y[${c}u + 2u * wg.x + 1u] = d.y;
+}""", n=h * w, c=c), [op["in"], f"{name}.moments"], [c // 2, 1, 1])
+    for source, to, n, m, weight, bias, last in (
+            (f"{name}.moments", f"{name}.hidden", 2 * c, hidden, op["read"], op["read_bias"], "max(s, 0.0)"),
+            (f"{name}.hidden", name, hidden, channels, op["adjust"], op["adjust_bias"], "s")):
+        b.step(f"{to}.dense", wgsl(storage([("P", "array<u32>"), ("X", "array<f32>"), ("Y", "array<f32>")]) + """
+${HELPERS}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= ${m}u) { return; }
+  var s = w1(${bias}u + id.x);
+  for (var i = 0u; i < ${n}u; i++) { s += w1(${weight}u + id.x * ${n}u + i) * X[i]; }
+  Y[id.x] = ${last};
+}""", m=m, n=n, weight=weight, bias=bias, last=last), ["P", source, to], [math.ceil(m / 64), 1, 1])
 
 
 def _up(b: Builder, op: dict, output: str) -> None:
