@@ -29,11 +29,15 @@ def check(plan: dict, name: str, cout: int, h: int, w: int, keys=("by", "bx", "o
 def conv3x3(b: Builder, *, step: str, cin: int, cout: int, h: int, w: int, plan: dict,
             mats: dict[str, int], entries: list[tuple[str, str, str]],
             finish: Callable[[dict[str, str]], str], scale: str | None = None,
-            helpers: str = "") -> None:
+            helpers: str = "", groups: int = 1) -> None:
     """Add the conv as `step`. `mats` maps each weight set's name to its offset in P, laid out
     [cin][3*3][cout]. `entries` are the bindings (name, type, buffer), X being the input and Y
     the output. `finish` is given each set's sum of channels c..c+3 at pixel `px` and returns
-    the WGSL that stores them; `scale`, a vec2f expression of `c2`, scales an input pair."""
+    the WGSL that stores them; `scale`, a vec2f expression of `c2`, scales an input pair. With
+    `groups`, each run of cout / groups output channels reads its own run of cin / groups input
+    channels, and the weights are laid out [cin / groups][3*3][cout]."""
+    cin //= groups
+    first = f" + co / {cout // groups}u * {cin // 2}u" if groups > 1 else ""
     BY, BX, oct = plan["by"], plan["bx"], plan["oct"]
     nv, f32w, tiled = oct // 4, plan.get("f32", False), plan.get("slm", False)
     pix = [(dy, dx) for dy in range(BY) for dx in range(BX)]
@@ -64,7 +68,7 @@ def conv3x3(b: Builder, *, step: str, cin: int, cout: int, h: int, w: int, plan:
                  "  workgroupBarrier();",
                  f"  for (var e = li; e < {CH * RY * RX}u; e += {WG * WG}u) {{",
                  f"    let y = y0 + i32((e % {RY * RX}u) / {RX}u); let x = x0 + i32(e % {RX}u);",
-                 f"    F[e] = select(0u, X[(c0 + e / {RY * RX}u) * {h * w}u + u32(y) * {w}u + u32(x)],",
+                 f"    F[e] = select(0u, X[(c0{first} + e / {RY * RX}u) * {h * w}u + u32(y) * {w}u + u32(x)],",
                  f"                  y >= 0 && y < {h} && x >= 0 && x < {w});",
                  "  }",
                  "  workgroupBarrier();",
@@ -72,7 +76,7 @@ def conv3x3(b: Builder, *, step: str, cin: int, cout: int, h: int, w: int, plan:
                  f"    let base = (c2 - c0) * {RY * RX}u;"]
     else:
         body += [f"  for (var c2 = 0u; c2 < {cin // 2}u; c2++) {{",
-                 f"    let base = c2 * {h * w}u;"]
+                 f"    let base = (c2{first}) * {h * w}u;"]
     body.append(f"    let wq = c2 * {9 * cout // 4}u + co / 4u;" if f32w else
                 f"    let we = c2 * {18 * cout}u + co; let wodd = we + {9 * cout}u;")
     sv = ""

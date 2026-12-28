@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from ganlive.engine import fit, program, program_stylegan2
+from ganlive.engine import fit, program, program_r3gan2, program_stylegan2
 from ganlive.engine.player import browser_layout
 from ganlive.engine.program import compile_program
+from ganlive.engine.program_r3gan2 import compile_r3gan2
 from ganlive.engine.program_stylegan2 import compile_stylegan2
 
 
@@ -15,6 +16,8 @@ def compile_manifest(manifest: dict, plans: dict | None = None, output: str = "r
     every browser plays well, and for the dials it plays (`player.browser_layout`)."""
     if manifest.get("family") == "stylegan2":
         program = compile_stylegan2(manifest, plans, output=output)
+    elif manifest.get("family") == "r3gan2":
+        program = compile_r3gan2(manifest, plans, output=output, browser=browser)
     else:
         program = compile_program(manifest, plans, output=output, browser=browser)
     for key in ("family", "probe", "dials", "stamp"):
@@ -30,10 +33,10 @@ def compile_manifest(manifest: dict, plans: dict | None = None, output: str = "r
 def quick_choices(manifest: dict) -> dict[str, list[dict]]:
     """The few plans a first launch tries on the layers that cost the most (`tune.quick`). A
     StyleGAN2 has none: `ganlive tune` tunes it."""
-    return {} if manifest.get("family") == "stylegan2" else program.quick_choices(manifest)
+    return {} if manifest.get("family") in ("stylegan2", "r3gan2") else program.quick_choices(manifest)
 
 
 def plan_choices(manifest: dict) -> dict[str, list[dict]]:
     """Each layer's plans worth trying (`ganlive tune`), by the name a plan is given under."""
-    family = program_stylegan2 if manifest.get("family") == "stylegan2" else program
+    family = {"stylegan2": program_stylegan2, "r3gan2": program_r3gan2}.get(manifest.get("family"), program)
     return family.plan_choices(manifest)
