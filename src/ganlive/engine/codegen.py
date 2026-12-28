@@ -70,6 +70,11 @@ class Builder:
         self.buffers[name] = {"size": max(16, math.ceil(size / 4) * 4), **spec}
         return name
 
+    def params(self, name: str, *words: int) -> str:
+        """A small buffer of a step's sizes and offsets, which a shader shared between layers
+        reads as `U`: one compile serves every layer (Firefox compiles each shader in turn)."""
+        return self.buffer(name, 4 * len(words), init="words", words=[int(w) for w in words])
+
     def shader(self, code: str) -> int:
         if code not in self.index:
             self.index[code] = len(self.shaders)

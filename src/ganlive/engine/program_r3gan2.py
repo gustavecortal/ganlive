@@ -58,10 +58,10 @@ def plan_choices(manifest: dict) -> dict[str, list[dict]]:
 
 def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
     """The bindings an op's ending needs and its WGSL, given the sum `s` of channels c..c+3 at
-    pixel `px` of an h x w map."""
+    pixel `px` of an h x w map. It reads its weights through `_weights`."""
     entries, lines = [], []
     if "bias" in op:
-        lines.append(f"s += w4({op['bias']}u + c);")
+        lines.append("s += w4(U[1] + c);")
     if "summary" in op:
         half = b.shape(op["out"])[0] // 4
         entries.append(("G", "array<vec4f>", op["summary"]))
@@ -70,7 +70,7 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
         _, h, w = b.shape(op["out"])
         _noise(b, op["name"], h, w)
         entries += [("N", "array<f32>", f"noise.{op['name']}"), ("K", "array<f32>", "K")]
-        lines.append(f"s += w4({op['noise']}u + c) * N[px] * K[{op['slot']}u];")
+        lines.append(f"s += w4(U[2] + c) * N[px] * K[{op['slot']}u];")
     if op.get("pixels"):
         return entries, "\n".join(lines) + _pixels(b, op, output)
     c, h, w = b.shape(op["out"])
@@ -103,6 +103,13 @@ def _pixels(b: Builder, op: dict, output: str) -> str:
     return at + f"Y[at] = pack4x8unorm(vec4f({rgb} * 0.5 + 0.5, 1.0));"
 
 
+def _weights(b: Builder, op: dict) -> list[tuple[str, str, str]]:
+    """The bindings of an op's weights: P, and where its matrix, bias and noise gains start in
+    it. In a buffer rather than in the shader, so that layers of one shape share a shader."""
+    at = b.params(f"{op['name']}.at", *(op.get(k, 0) for k in ("w", "bias", "noise")))
+    return [("P", "array<u32>", "P"), ("U", "array<u32>", at)]
+
+
 def _target(op: dict, output: str) -> tuple[str, str, str]:
     if op.get("pixels"):
         return ("Y", "array<f32>" if output == "f32" else "array<u32>", "out")
@@ -114,14 +121,14 @@ def _point(b: Builder, op: dict, output: str) -> None:
     cout, M = b.shape(op["out"])[0], h * w
     plan = {"rm": 4, "rn": 1, **b.overrides.get(op["name"], {})}
     extra, ending = _ending(b, op, output)
-    decl, bufs = bindings([("P", "array<u32>", "P"), ("X", "array<u32>", op["in"]),
+    decl, bufs = bindings([*_weights(b, op), ("X", "array<u32>", op["in"]),
                            _target(op, output), *extra])
     gather = "\n".join(f"      if (m4 + {i}u < {M}u) {{ let x = unpack2x16float(X[k / 2u * {M}u + m4 + {i}u]); "
                        f"v0[{i}] = x.x; v1[{i}] = x.y; }}" for i in range(4))
     code, groups = matmul(
         M=M, N=cout, K=cin, S=1, rm=plan["rm"], rn=plan["rn"], mats=("v",),
         tk=depth(b.shared, plan["rm"], plan["rn"], 1), decl=decl + wgsl("${HELPERS}"), gather=gather,
-        bload=f"      Bv[e] = w4({op['w']}u + k * {cout}u + nn);",
+        bload=f"      Bv[e] = w4(U[0] + k * {cout}u + nn);",
         finish=lambda acc: f"    let px = m; var s = {acc['v']};\n{ending}")
     b.step(op["name"], code, bufs, groups)
 
@@ -136,7 +143,7 @@ def _conv(b: Builder, op: dict, output: str) -> None:
     plan = direct.check(dict(b.overrides.get(op["name"], default)), op["name"], cout, h, w)
     extra, ending = _ending(b, op, output)
     # An automatic layout drops a binding the shader never reads.
-    weights = [("P", "array<u32>", "P")] if "w4(" in ending or not plan.get("f32") else []
+    weights = _weights(b, op) if "w4(" in ending else [] if plan.get("f32") else [("P", "array<u32>", "P")]
     conv3x3(b, step=op["name"], cin=cin, cout=cout, h=h, w=w, plan=plan, mats={"v": op["w"]},
             entries=[*weights, ("X", "array<u32>", op["in"]), _target(op, output), *extra],
             finish=lambda acc: f"    var s = {acc['v']};\n{ending}", groups=op.get("groups", 1))
@@ -188,7 +195,7 @@ def _wino(b: Builder, op: dict, output: str) -> None:
         f"  {{ let px = (2u * (block / {bw}u) + {i}u) * {w}u + 2u * (block % {bw}u) + {j}u;\n    var s = "
         + winograd.combine(winograd.A[i], winograd.A[j], lambda a, c: f"m{a * 4 + c}") + f";\n{ending} }}"
         for i in range(2) for j in range(2))
-    weights = [("P", "array<u32>", "P")] if "w4(" in ending else []
+    weights = _weights(b, op) if "w4(" in ending else []
     decl, bufs = bindings([*weights, ("X", "array<vec4f>", sums), _target(op, output), *extra])
     n = blocks * cout // 4
     groups, index = linear(n)

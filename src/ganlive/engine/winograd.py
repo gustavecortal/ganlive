@@ -35,17 +35,17 @@ def kernels(b: Builder, step: str, dst: str, weight: int, cin: int, cout: int) -
         for p in range(16))
     n = cin * cout // 2
     groups, index = linear(n)
-    b.step(step, wgsl(storage([("P", "array<u32>"), ("Y", "array<u32>")]) + """
+    b.step(step, wgsl(storage([("P", "array<u32>"), ("Y", "array<u32>"), ("U", "array<u32>")]) + """
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   let i = ${index};
   if (i >= ${n}u) { return; }
   let ci = i / ${half}u; let co = 2u * (i % ${half}u);
-  let e = ${weight}u + ci * ${taps}u + co;
+  let e = U[0] + ci * ${taps}u + co;
 ${g}
 ${stores}
-}""", index=index, n=n, half=cout // 2, weight=weight, taps=9 * cout, g=g, stores=stores),
-           ["P", dst], groups, load=True)
+}""", index=index, n=n, half=cout // 2, taps=9 * cout, g=g, stores=stores),
+           ["P", dst, b.params(f"{dst}.at", weight)], groups, load=True)
 
 
 def patches(b: Builder, step: str, src: str, dst: str, cin: int, h: int, w: int) -> None:

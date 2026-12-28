@@ -208,12 +208,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     b.step("init", code, ["P", "Z", tensors[op["out"]]], [math.ceil(n / 64), 1, 1])
 
 
-def _params(b: Builder, name: str, *words: int) -> str:
-    """A small buffer of a step's sizes and offsets, which a shader shared between layers reads
-    as `U`: one compile serves every layer (a browser compiles each shader in turn)."""
-    return b.buffer(name, 4 * len(words), init="words", words=[int(w) for w in words])
-
-
 # The SLE gate's four small steps, one shader each for every gate. U: see `_sle`.
 SLE_POOL = wgsl(storage([("P", "array<u32>"), ("X", "array<u32>"), ("Y", "array<f32>"),
                          ("U", "array<u32>")]) + """
@@ -278,8 +272,8 @@ def _sle(b: Builder, op: dict, tensors: dict) -> None:
     parts = math.ceil(n / 256)
     hidden = b.buffer(f"{name}.hidden", parts * ch * 4)
     silu = b.buffer(f"{name}.silu", ch * 4)
-    pool = _params(b, f"{name}.pool.u", n, h, w, op["rows"], op["cols"])
-    fc = _params(b, f"{name}.fc.u", n, ch, op["fc1"], parts, op["fc2"], slot)
+    pool = b.params(f"{name}.pool.u", n, h, w, op["rows"], op["cols"])
+    fc = b.params(f"{name}.fc.u", n, ch, op["fc1"], parts, op["fc2"], slot)
     b.step(f"{name}.pool", SLE_POOL, ["P", tensors[op["low"]], pooled, pool], [math.ceil(n / 64), 1, 1])
     b.step(f"{name}.fc1", SLE_FC1, ["P", pooled, hidden, fc], [math.ceil(ch / 64), parts, 1])
     b.step(f"{name}.silu", SLE_SILU, [hidden, silu, fc], [math.ceil(ch / 64), 1, 1])
@@ -412,7 +406,7 @@ def _parity_weights(b: Builder, op: dict, cin: int, cout: int) -> str:
     name = f"parity.{op['out']}"
     n = 4 * (cin // 2) * 4 * (cout // 4)
     b.buffer(name, n * 64)
-    words = _params(b, f"{name}.u", n, cout // 4, cin // 2, op["wv"], op["wg"])
+    words = b.params(f"{name}.u", n, cout // 4, cin // 2, op["wv"], op["wg"])
     b.step(name, PARITY, ["P", name, words], linear(n)[0], load=True)
     return name
 
@@ -536,6 +530,6 @@ def _noise(b: Builder, key: str, h: int, w: int) -> None:
     """A noise layer's buffer, filled once at load by `NOISE` with the layer's own seed."""
     n = h * w
     b.buffer(f"noise.{key}", n * 4)
-    _params(b, f"noise.{key}.n", n, noise_seed(key))
+    b.params(f"noise.{key}.n", n, noise_seed(key))
     b.step(f"noise.{key}", NOISE, [f"noise.{key}", f"noise.{key}.n"], linear(n, 256)[0],
            load=True)

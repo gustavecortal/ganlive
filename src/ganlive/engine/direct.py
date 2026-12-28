@@ -141,9 +141,9 @@ def f32_weights(b: Builder, key: str, mats: dict[str, int], cin: int, cout: int)
     k = 2 * len(mats)
     b.buffer(name, n * k * 16)
     groups, index = linear(n)
-    stores = "\n".join(f"  Y[{k}u * i + {2 * a}u] = w4({off}u + e); Y[{k}u * i + {2 * a + 1}u] = w4({off}u + e + {9 * cout}u);"
-                       for a, off in enumerate(mats.values()))
-    b.step(name, wgsl(storage([("P", "array<u32>"), ("Y", "array<vec4f>")]) + """
+    stores = "\n".join(f"  Y[{k}u * i + {2 * a}u] = w4(U[{a}] + e); Y[{k}u * i + {2 * a + 1}u] = w4(U[{a}] + e + {9 * cout}u);"
+                       for a in range(len(mats)))
+    b.step(name, wgsl(storage([("P", "array<u32>"), ("Y", "array<vec4f>"), ("U", "array<u32>")]) + """
 ${HELPERS}
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -151,5 +151,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (i >= ${n}u) { return; }
   let e = (i / ${q4}u / 9u) * ${even}u + (i / ${q4}u % 9u) * ${cout}u + (i % ${q4}u) * 4u;
 ${stores}
-}""", index=index, n=n, q4=q4, even=18 * cout, cout=cout, stores=stores), ["P", name], groups, load=True)
+}""", index=index, n=n, q4=q4, even=18 * cout, cout=cout, stores=stores),
+           ["P", name, b.params(f"{name}.at", *mats.values())], groups, load=True)
     return name
