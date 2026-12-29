@@ -43,13 +43,15 @@ export async function gpu() {
 
 /** Whether this browser says late that work is done. Chrome and Safari say so at once. Firefox
  *  polls, every 100 ms on an idle card and sooner on a busy one, so this is asked before any
- *  work is on it, and before shaders compile, which delays Chrome's answer too. */
+ *  work is on it, and before shaders compile, which delays Chrome's answer too. The first answer
+ *  is not counted: it can come at any point of a poll, so early in Firefox. The next ones start
+ *  right after a poll. */
 async function reportsLate(device) {
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     const t = performance.now();
     device.queue.submit([]);
     await device.queue.onSubmittedWorkDone();
-    if (performance.now() - t < 40) return false;
+    if (i > 0 && performance.now() - t < 40) return false;
   }
   return true;
 }
