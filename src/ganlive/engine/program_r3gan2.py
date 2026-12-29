@@ -11,8 +11,8 @@ its gains folded in. Ops, activations being fp16 channel pairs packed in u32:
   summary  each channel's mean and deviation over the map, through two dense layers, to the gains
            and shifts of another op's output
 An ending is a bias, those gains and shifts, noise, a residual addition to `out` in place, and
-an activation. `conv` can also move its channels to space ("shuffle") or draw 4x4 pixels a cell
-("pixels").
+an activation. `conv` can also move its channels to space ("shuffle") or draw 4x4 or 8x8 pixels a
+cell ("pixels").
 """
 
 from __future__ import annotations
@@ -95,8 +95,10 @@ def _ending(b: Builder, op: dict, output: str) -> tuple[list, str]:
 
 def _pixels(b: Builder, op: dict, output: str) -> str:
     """Channels 4k .. 4k + 3 are red, green, blue and nothing, of the k-th pixel of a cell."""
-    w, plane = b.m["width"], b.m["width"] * b.m["height"]
-    at = f"\nlet at = (px / {w // 4}u * 4u + (c >> 4u)) * {w}u + px % {w // 4}u * 4u + ((c >> 2u) & 3u);\n"
+    w, plane, cells = b.m["width"], b.m["width"] * b.m["height"], b.shape(op["in"])[2]
+    side = w // cells                       # 4 or 8. In bits, as in `_ending`
+    at = (f"\nlet at = (px / {cells}u * {side}u + (c >> {side.bit_length() + 1}u)) * {w}u "
+          f"+ px % {cells}u * {side}u + ((c >> 2u) & {side - 1}u);\n")
     if output == "f32":
         return at + f"s = clamp(s, vec4f(-1.0), vec4f(1.0)); Y[at] = s.x; Y[{plane}u + at] = s.y; Y[{2 * plane}u + at] = s.z;"
     rgb = "s.zyx" if output == "bgra8" else "s.xyz"
