@@ -18,6 +18,10 @@ const equal = (a, b) => a === b || (!!a && !!b && a.every((v, i) => v === b[i]))
 const LONGEST_STEP_S = 0.25;
 /** Frames on the card at most, so a GPU slower than the screen never builds a queue. */
 const DEPTH = 2;
+/** The latest a browser that is drawing says a frame is done, in ms (`reportLag`). */
+const LATEST = 20;
+/** What `reportLag` found for each device `gpu` opened. */
+const lags = new WeakMap();
 /** The holder the page's sliders hold dials under, above knobs and pads. */
 export const HAND = "console";
 export const HAND_PRIORITY = 10;
@@ -29,20 +33,24 @@ export async function gpu() {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
   if (!adapter) throw new Error("WebGPU found no graphics card to use.");
   const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage } = adapter.limits;
-  return adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage } });
+  const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage } });
+  lags.set(device, reportLag(device).catch(() => 0));
+  return device;
 }
 
-/** How late this browser says work is done, in ms: at once in Chrome and Safari, on a 100 ms
- *  poll in Firefox. The least of a few empty submissions. */
+/** How late this browser says a frame is done, in ms: at once in Chrome and Safari. Firefox
+ *  polls, every 100 ms on an idle card and within LATEST while it draws, so two empty
+ *  submissions tell them apart, but only before any work is on the card. With no allowance for
+ *  it, Firefox drew 55 frames a second of the 148 it can. */
 async function reportLag(device) {
   let least = Infinity;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     const t = performance.now();
     device.queue.submit([]);
     await device.queue.onSubmittedWorkDone();
     least = Math.min(least, performance.now() - t);
   }
-  return least;
+  return least > 2 * LATEST ? LATEST : 0;
 }
 
 /** One model ready to play: its program (`base` + program.json) and weights, its dials, and
@@ -105,9 +113,11 @@ export class Player {
     this.context = canvas.getContext("webgpu");
     this.context.configure({ device, format: this.format, alphaMode: "opaque" });
     this.pending = 0;
-    // Measured once, while the first model loads. Until then frames are paced without it.
     this.lag = 0;
-    reportLag(device).then((ms) => (this.lag = ms), () => {});
+    lags.get(device)?.then((ms) => (this.lag = ms));
+    /** The usual ms between two drawn frames, and when the last was drawn. */
+    this.every = 1000 / 60;
+    this.drawn = null;
     this.last = null;
     this.shown = null;
     /** A take, while recording (`take.Recording`). */
@@ -211,9 +221,10 @@ export class Player {
   /** The drums, the dials and the beat at `now`, then the picture, unless the card is behind or
    *  nothing changed. */
   step(m, now) {
-    const dt = this.update(m, now);
-    // The card is behind: skip rather than queue, which would hold up the page around it.
-    if (this.pending >= DEPTH + Math.ceil(this.lag / Math.max(dt * 1000, 4))) return false;
+    this.update(m, now);
+    // The card is behind: skip rather than queue, which would hold up the page around it. What
+    // it drew while the browser had yet to say so does not count.
+    if (this.pending >= DEPTH + Math.ceil(this.lag / Math.max(this.every, 4))) return false;
     const same = !this.redraw && !m.settings.changed && this.shown && equal(this.shown, this.latent)
       && equal(this.shownPush, this.push);
     if (same) return false;
@@ -222,7 +233,7 @@ export class Player {
   }
 
   /** The drums, the dials and the beat at `now`: the latent and settings model `m` would draw
-   *  then. Returns the seconds since the last update. */
+   *  then. */
   update(m, now) {
     const dt = this.last === null ? 0 : (now - this.last) / 1000;
     this.last = now;
@@ -234,7 +245,6 @@ export class Player {
     this.latent = this.walk.latent(this.clock.beats);
     const { directions, amounts } = this.walk.cfg;
     this.push = m.model.pushWidth ? stylePush(directions, amounts, m.model.pushWidth) : null;
-    return dt;
   }
 
   /** The last update's picture, on the screen. */
@@ -254,6 +264,8 @@ export class Player {
     this.device.queue.submit([encoder.finish()]);
     this.pending++;
     const t = performance.now();
+    if (this.drawn !== null) this.every += 0.1 * (Math.min(t - this.drawn, 100) - this.every);
+    this.drawn = t;
     this.device.queue.onSubmittedWorkDone().then(() => {
       this.pending--;
       this.stats.ms = 0.9 * this.stats.ms + 0.1 * (performance.now() - t);
