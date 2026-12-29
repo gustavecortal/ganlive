@@ -1,7 +1,7 @@
 """Compile an R3GAN2 latent generator and its small decoder into one program, from the latent
 to the pixels, so that no picture crosses to the host.
 
-The manifest is written by photogan (`python -m photogan.browser`), its weights normalised and
+The manifest is written by the training code, its weights normalised and
 its gains folded in. Ops, activations being fp16 channel pairs packed in u32:
   head     z -> dense -> leaky ReLU -> grouped learned basis, the 4x6 base map
   point    1x1 convolution as a matrix product, then one of the endings below

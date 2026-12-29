@@ -1,5 +1,5 @@
 """The dials of a converted R3GAN2, measured on the pictures its own engine model draws. The
-conversion itself is photogan's (`python -m photogan.browser`), which calls this."""
+conversion itself belongs to the training code, which calls this."""
 
 from __future__ import annotations
 
