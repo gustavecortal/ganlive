@@ -18,10 +18,13 @@ const equal = (a, b) => a === b || (!!a && !!b && a.every((v, i) => v === b[i]))
 const LONGEST_STEP_S = 0.25;
 /** Frames on the card at most, so a GPU slower than the screen never builds a queue. */
 const DEPTH = 2;
-/** The latest a browser that is drawing says a frame is done, in ms (`reportLag`). */
-const LATEST = 20;
-/** What `reportLag` found for each device `gpu` opened. */
-const lags = new WeakMap();
+/** Frames beyond DEPTH in a browser that says late when one is done (`reportsLate`): with fewer,
+ *  Firefox draws lichen at 39 to 85 frames a second rather than 97. */
+const UNREPORTED = 4;
+/** A model slower than this, in ms a frame, gets one instead, or its queue holds up the page. */
+const SLOW = 1000 / 30;
+/** The devices `gpu` opened in such a browser. */
+const late = new WeakSet();
 /** The holder the page's sliders hold dials under, above knobs and pads. */
 export const HAND = "console";
 export const HAND_PRIORITY = 10;
@@ -34,23 +37,21 @@ export async function gpu() {
   if (!adapter) throw new Error("WebGPU found no graphics card to use.");
   const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage } = adapter.limits;
   const device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage } });
-  lags.set(device, reportLag(device).catch(() => 0));
+  if (await reportsLate(device)) late.add(device);
   return device;
 }
 
-/** How late this browser says a frame is done, in ms: at once in Chrome and Safari. Firefox
- *  polls, every 100 ms on an idle card and within LATEST while it draws, so two empty
- *  submissions tell them apart, but only before any work is on the card. With no allowance for
- *  it, Firefox drew 55 frames a second of the 148 it can. */
-async function reportLag(device) {
-  let least = Infinity;
+/** Whether this browser says late that work is done. Chrome and Safari say so at once. Firefox
+ *  polls, every 100 ms on an idle card and sooner on a busy one, so this is asked before any
+ *  work is on it, and before shaders compile, which delays Chrome's answer too. */
+async function reportsLate(device) {
   for (let i = 0; i < 2; i++) {
     const t = performance.now();
     device.queue.submit([]);
     await device.queue.onSubmittedWorkDone();
-    least = Math.min(least, performance.now() - t);
+    if (performance.now() - t < 40) return false;
   }
-  return least > 2 * LATEST ? LATEST : 0;
+  return true;
 }
 
 /** One model ready to play: its program (`base` + program.json) and weights, its dials, and
@@ -113,8 +114,7 @@ export class Player {
     this.context = canvas.getContext("webgpu");
     this.context.configure({ device, format: this.format, alphaMode: "opaque" });
     this.pending = 0;
-    this.lag = 0;
-    lags.get(device)?.then((ms) => (this.lag = ms));
+    this.late = late.has(device);
     /** The usual ms between two drawn frames, and when the last was drawn. */
     this.every = 1000 / 60;
     this.drawn = null;
@@ -196,6 +196,12 @@ export class Player {
     if (Object.keys(found).length) this.runner.hold(HAND, { ...this.runner.heldBy(HAND), ...found }, HAND_PRIORITY);
   }
 
+  /** Whether the card has enough to draw: skip a frame rather than queue it, which would hold up
+   *  the page around it. */
+  get behind() {
+    return this.pending >= DEPTH + (this.late ? (this.every > SLOW ? 1 : UNREPORTED) : 0);
+  }
+
   /** The animation frame at `now` (ms, a requestAnimationFrame time). Returns whether it drew.
    *
    *  While recording, the take sets the time: the drums, the dials and the beat are worked out at
@@ -213,7 +219,7 @@ export class Player {
       take.log(m, this.walk, m.settings);
       logged = true;
     }
-    if (!logged || this.pending >= DEPTH + Math.ceil((this.lag * take.fps) / 1000)) return false;
+    if (!logged || this.behind) return false;
     this.draw(m);
     return true;
   }
@@ -222,9 +228,7 @@ export class Player {
    *  nothing changed. */
   step(m, now) {
     this.update(m, now);
-    // The card is behind: skip rather than queue, which would hold up the page around it. What
-    // it drew while the browser had yet to say so does not count.
-    if (this.pending >= DEPTH + Math.ceil(this.lag / Math.max(this.every, 4))) return false;
+    if (this.behind) return false;
     const same = !this.redraw && !m.settings.changed && this.shown && equal(this.shown, this.latent)
       && equal(this.shownPush, this.push);
     if (same) return false;
